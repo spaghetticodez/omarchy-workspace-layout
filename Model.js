@@ -1666,7 +1666,16 @@ function omarchyToggleChanges(previous, snapshot, liveIds) {
     }
     if (!first && !live[key] && before[key]
       && before[key].stamp === record.stamp && before[key].layout === record.layout) continue
-    out.push({ workspace: key, layout: record.layout, onlyBuiltins: first && !live[key] })
+    // Before changing default.lua Omarchy saves the old mode for each busy
+    // workspace without a file. These can arrive a scan before default.lua.
+    // The old default is not a request to replace a custom layout; an actual
+    // press has its own record below and still wins.
+    var created = !first && key !== "default" && !before[key]
+    var preserve = created && before.default && record.layout === before.default.layout
+    var change = { workspace: key, layout: record.layout, onlyBuiltins: first && !live[key] }
+    if (created) change.saved = true
+    if (preserve) change.preserve = true
+    out.push(change)
   }
   // Omarchy 4.5 deletes a workspace's file when Super+L cycles it back onto
   // the default, so that a later change of default reaches it too. A file
@@ -1736,7 +1745,10 @@ function followOmarchyToggles(config, assignments, opts) {
     if (!isBuiltin(layout)) continue
     var monitors = options.workspaceMonitors || {}
     var current = layoutIdForWorkspace(draft || normalized, workspace, monitors[workspace])
-    if (current === layout) continue
+    if (list[i].preserve && current !== layout) continue
+    // A new file makes an inherited mode explicit even if the screen looks
+    // the same now. The next default change must leave this workspace alone.
+    if (current === layout && (!list[i].saved || activeProfile(draft || normalized).assignments[workspace])) continue
     if (onlyBuiltins && !isBuiltin(current)) continue
     if (!draft) {
       draft = JSON.parse(JSON.stringify(normalized))

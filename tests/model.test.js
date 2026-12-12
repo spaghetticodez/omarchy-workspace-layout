@@ -2883,6 +2883,61 @@ test("Omarchy's default layout becomes the profile fallback", () => {
   assert.equal(live.profiles[0].fallback, "scrolling")
 })
 
+// Exercise the watcher's actual ingestion path, including the snapshot from
+// the preceding scan. The default script writes busy workspaces first.
+function toggleWatcher(profile, workspaceMonitors = {}) {
+  const state = {
+    Model, active: true, config: Model.normalizeConfig({ profiles: [{ name: "default", ...profile }] }),
+    workspaceMonitors, snapshot: null, scanLive: {}, Shared: { wasForgotten: () => false },
+    consume() {}, followed(next) { state.config = next }
+  }
+  const ingest = qmlFunction("OmarchyToggleFollow.qml", "ingest", state)
+  return (text, live = {}) => {
+    state.scanLive = live
+    ingest(text)
+    return Model.activeProfile(state.config)
+  }
+}
+
+const oldDefault = toggleRecord("default", "old", 'o.workspace_mode({ default = "dwindle" })')
+const newDefault = toggleRecord("default", "new", 'o.workspace_mode({ default = "scrolling" })')
+const savedDwindle = toggleRecord("3", "saved", 'o.workspace_mode({ workspace = "3", mode = "dwindle" })')
+
+test("saving busy workspaces does not replace a custom layout with the old default", () => {
+  for (const split of [false, true]) {
+    const scan = toggleWatcher({ assignments: { 3: "golden" } })
+    scan(oldDefault)
+    if (split) assert.equal(scan(oldDefault + savedDwindle, { 3: true }).assignments[3], "golden")
+    const result = scan(newDefault + savedDwindle, { default: true, 3: !split })
+    assert.equal(result.fallback, "scrolling")
+    assert.equal(result.assignments[3], "golden")
+  }
+  const monitor = toggleWatcher({ monitors: { "DP-1": "focus" } }, { 3: "DP-1" })
+  monitor(oldDefault)
+  assert.deepEqual(monitor(newDefault + savedDwindle).assignments, {})
+})
+
+test("saving busy workspaces keeps an inherited built-in across a default change", () => {
+  for (const previous of ["", oldDefault]) {
+    for (const split of [false, true]) {
+      const scan = toggleWatcher({ fallback: "dwindle" })
+      scan(previous)
+      if (split) scan(previous + savedDwindle, { 3: true })
+      const result = scan(newDefault + savedDwindle, { default: true, 3: !split })
+      assert.equal(result.fallback, "scrolling")
+      assert.deepEqual(result.assignments, { 3: "dwindle" })
+      assert.deepEqual(scan(newDefault).assignments, {})
+    }
+  }
+})
+
+test("a recorded choice still wins alongside busy files and a new default", () => {
+  const scan = toggleWatcher({ assignments: { 3: "golden" } })
+  scan(oldDefault)
+  const press = toggleRecord("live:3-1", "-", 'o.workspace_mode({ workspace = "3", mode = "dwindle" })')
+  assert.equal(scan(newDefault + savedDwindle + press).assignments[3], "dwindle")
+})
+
 test("a Super+L file Omarchy deletes hands the workspace back to the default", () => {
   const config = Model.normalizeConfig({
     layouts: [{ id: "focus", name: "Focus", weights: [25, 50, 25] }],
