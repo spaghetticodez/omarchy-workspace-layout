@@ -3011,6 +3011,29 @@ test("the generated Lua records a live Super+L press, never a replayed file",
     }
   })
 
+test("a file-less return to the default releases the override for later defaults", () => {
+  const press = toggleRecord("live:3-1", "-", 'o.workspace_mode({ workspace = "3", mode = "dwindle" })')
+  for (const previous of ["", oldDefault]) {
+    const scan = toggleWatcher({ assignments: { 3: "golden", 4: "focus" } })
+    scan(previous)
+    assert.deepEqual(scan(previous + press).assignments, { 4: "focus" })
+    const next = scan(newDefault, { default: true })
+    assert.equal(next.fallback, "scrolling")
+    assert.deepEqual(next.assignments, { 4: "focus" })
+  }
+})
+
+test("a file-less return respects the monitor default and the latest press", () => {
+  const press = toggleRecord("live:3-9", "-", 'o.workspace_mode({ workspace = "3", mode = "dwindle" })')
+  const earlier = toggleRecord("live:3-8", "-", 'o.workspace_mode({ workspace = "3", mode = "scrolling" })')
+  for (const layout of ["dwindle", "golden"]) {
+    const scan = toggleWatcher({ assignments: { 3: "focus" }, monitors: { "DP-1": layout } }, { 3: "DP-1" })
+    scan(oldDefault)
+    assert.deepEqual(scan(oldDefault + press + earlier).assignments,
+      layout === "dwindle" ? {} : { 3: "dwindle" })
+  }
+})
+
 test("a recorded press moves a plugin-layout workspace to the mode chosen", () => {
   const config = Model.normalizeConfig({
     layouts: [{ id: "focus", name: "Focus", weights: [25, 50, 25] }],
@@ -3025,8 +3048,8 @@ test("a recorded press moves a plugin-layout workspace to the mode chosen", () =
   // Even on the first scan a press is a choice; the newest press wins.
   const changes = Model.omarchyToggleChanges(null, snap, {})
   assert.deepEqual(changes, [
-    { workspace: "1", layout: "dwindle", onlyBuiltins: false },
-    { workspace: "1", layout: "scrolling", onlyBuiltins: false }
+    { workspace: "1", layout: "dwindle", onlyBuiltins: false, noFile: true },
+    { workspace: "1", layout: "scrolling", onlyBuiltins: false, noFile: true }
   ])
   const next = Model.followOmarchyToggles(config, changes)
   assert.equal(next.profiles[0].assignments["1"], "scrolling")

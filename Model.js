@@ -1691,7 +1691,9 @@ function omarchyToggleChanges(previous, snapshot, liveIds) {
   // Presses last and in the order they happened, so the newest one wins.
   presses.sort(function(a, b) { return Number(a.stamp) - Number(b.stamp) })
   for (var i = 0; i < presses.length; i++) {
-    out.push({ workspace: presses[i].workspace, layout: presses[i].layout, onlyBuiltins: false })
+    var press = presses[i]
+    out.push({ workspace: press.workspace, layout: press.layout, onlyBuiltins: false,
+      noFile: !snapshot[press.workspace] })
   }
   return out
 }
@@ -1728,12 +1730,16 @@ function followOmarchyToggles(config, assignments, opts) {
     }
     var workspace = normalizeWorkspaceId(list[i] && list[i].workspace)
     if (workspace === null) continue
-    if (list[i].removed !== undefined) {
-      // A custom layout the user has since given the workspace keeps it; a
-      // built-in one came from Super+L (or matches what it would pick), and
-      // the workspace now follows the default.
+    // A real press can return to the default without a file ever existing.
+    // Resolve without the workspace override: a different monitor default
+    // would undo the press, so in that case keep the choice explicit.
+    var monitor = (options.workspaceMonitors || {})[workspace]
+    var returned = list[i].noFile && isBuiltin(list[i].layout)
+      && list[i].layout === layoutIdForWorkspace(draft || normalized, null, monitor)
+    if (list[i].removed !== undefined || returned) {
+      // A deletion alone may be stale. Only a press can release a custom layout.
       var held = activeProfile(draft || normalized).assignments[workspace]
-      if (held === undefined || !isBuiltin(held)) continue
+      if (held === undefined || (!returned && !isBuiltin(held))) continue
       if (!draft) {
         draft = JSON.parse(JSON.stringify(normalized))
         profile = activeProfile(draft)
@@ -1743,8 +1749,7 @@ function followOmarchyToggles(config, assignments, opts) {
     }
     var layout = String((list[i] && list[i].layout) || "")
     if (!isBuiltin(layout)) continue
-    var monitors = options.workspaceMonitors || {}
-    var current = layoutIdForWorkspace(draft || normalized, workspace, monitors[workspace])
+    var current = layoutIdForWorkspace(draft || normalized, workspace, monitor)
     if (list[i].preserve && current !== layout) continue
     // A new file makes an inherited mode explicit even if the screen looks
     // the same now. The next default change must leave this workspace alone.
