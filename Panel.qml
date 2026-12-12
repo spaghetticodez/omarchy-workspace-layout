@@ -354,7 +354,7 @@ Panel {
     if (Model.isWorkspaceManaged(config, workspace, monitor)) {
       return Model.layoutIdForWorkspace(config, workspace, monitor)
     }
-    return sync.liveWorkspaceLayouts[Model.workspaceKey(workspace)] || "dwindle"
+    return (backgroundSync && backgroundSync.liveWorkspaceLayouts[Model.workspaceKey(workspace)]) || "dwindle"
   }
 
   readonly property real screenAspect: {
@@ -803,12 +803,17 @@ Panel {
   }
 
   Connections {
-    target: sync
+    target: root.backgroundSync
     function onWorkspacesRenamed(renames) {
-      var next = Model.renamedWorkspaces(root.config, renames)
+      // The service saves the rename once. Every panel follows its selection.
+      var next = Shared.serviceRunning() ? null : Model.renamedWorkspaces(root.config, renames)
       if (next) store.save(next)
       if (renames[root.selectedWorkspace]) root.selectedWorkspace = renames[root.selectedWorkspace]
     }
+  }
+
+  Connections {
+    target: sync
     function onSwapped(from, to, profile) {
       var next = Model.swappedWorkspaces(root.config, from, to, profile)
       if (next) store.save(next)
@@ -1713,7 +1718,7 @@ Panel {
           root.adoptLaunched(list)
           // The login furnishing waits for this: it is the first and only read
           // of what is already open.
-          if (root.autostartWanted && root.editable && sync.applied) {
+          if (root.autostartWanted && root.editable && root.layoutsApplied) {
             root.autostartWanted = false
             root.furnishSession()
           }
@@ -1786,7 +1791,7 @@ Panel {
     id: autostartArm
     interval: 2500
     repeat: false
-    running: !root.autostartDone && store.ready && sync.applied && !sync.swapping && !terminalProbe.running
+    running: !root.autostartDone && store.ready && root.layoutsApplied && !sync.swapping && !terminalProbe.running
       && root.appCatalog.length > 0
     onTriggered: autostartClaim.running = true
   }
@@ -1825,14 +1830,24 @@ Panel {
   // after a change on disk — and this copy keeps only what the user does in
   // it. Read from Shared.js, which is plain JS and not reactive, so it is
   // polled; the read costs nothing and starts no process.
-  property bool serviceRunning: false
+  property QtObject serviceSync: Shared.serviceSync()
+  readonly property bool serviceRunning: !!serviceSync
+  readonly property var backgroundSync: serviceSync || sync
+  readonly property bool layoutsApplied: !!backgroundSync && backgroundSync.applied
+  onServiceRunningChanged: {
+    if (!serviceRunning && store && store.ready && sync) {
+      // Do not infer renames from the panel's last pre-service snapshot.
+      sync.previousWorkspaceNames = null
+      syncTimer.restart()
+    }
+  }
 
   Timer {
     interval: 2000
     repeat: true
     running: true
     triggeredOnStart: true
-    onTriggered: root.serviceRunning = Shared.serviceRunning()
+    onTriggered: root.serviceSync = Shared.serviceSync()
   }
 
   ConfigStore {
@@ -1853,21 +1868,21 @@ Panel {
 
   HyprlandSync {
     id: sync
+    panelInstance: true
     config: store.config
     active: store.ready
     sourceToken: store.sourceToken
     workspaceIds: root.workspaceRow
     workspaceMonitors: root.workspaceMonitors
-    manageLoader: true
+    manageLoader: !root.serviceRunning
   }
 
-  // Coalesce: a save writes the file, the watcher re-reads it, and the revision
-  // bumps twice for one edit. Waiting a beat collapses that into one round-trip.
+  // A service may have mounted since this timer was armed.
   Timer {
     id: syncTimer
     interval: 180
     repeat: false
-    onTriggered: if (store.ready) sync.sync()
+    onTriggered: if (store.ready && !Shared.serviceRunning()) sync.sync()
   }
 
   // A workspace moved to another screen may resolve to a different layout.

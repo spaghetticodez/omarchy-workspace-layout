@@ -2784,9 +2784,15 @@ test("one copy owns the background sync when the service runs beside the panel (
   const shared = read("Shared.js")
   // Shared between every importer in the shell, unlike Model.js.
   assert.match(shared, /^\.pragma library$/m)
-  assert.match(service, /Shared\.serviceStarted\(\)/)
-  assert.match(service, /Component\.onDestruction: Shared\.serviceStopped\(\)/)
-  assert.match(panel, /root\.serviceRunning = Shared\.serviceRunning\(\)/)
+  assert.match(service, /Shared\.serviceStarted\(sync\)/)
+  assert.match(service, /Component\.onDestruction: Shared\.serviceStopped\(sync\)/)
+  assert.match(panel, /root\.serviceSync = Shared\.serviceSync\(\)/)
+  assert.match(panel, /panelInstance: true/)
+  assert.match(panel, /backgroundSync: serviceSync \|\| sync/)
+  assert.match(panel, /backgroundSync\.liveWorkspaceLayouts/)
+  assert.match(panel, /store\.ready && root\.layoutsApplied/)
+  assert.match(panel, /layoutsApplied: !!backgroundSync && backgroundSync\.applied/)
+  assert.match(panel, /target: root\.backgroundSync\s+function onWorkspacesRenamed/)
   // The panel's watcher and its re-apply on disk changes stand down...
   assert.match(panel, /active: store\.ready && sync\.workspacesReady && !sync\.swapping && !root\.serviceRunning/)
   assert.match(panel, /onRevisionChanged: if \(!root\.serviceRunning\) syncTimer\.restart\(\)/)
@@ -2794,16 +2800,25 @@ test("one copy owns the background sync when the service runs beside the panel (
   assert.match(follow, /running: root\.dirReady && root\.active/)
   assert.doesNotMatch(follow, /watchProcess\.running = true/)
 
-  // The counter itself, evaluated without the QML-only pragma line.
+  // Evaluate only the repository's Shared.js without its QML pragma, never
+  // runtime inputs. Exercise overlapping service copies during reload.
   const lib = {}
   new Function("exports", shared.replace(/^\.pragma library$/m, "") +
     "\nexports.start = serviceStarted; exports.stop = serviceStopped; exports.running = serviceRunning;" +
-    "\nexports.forget = forget; exports.wasForgotten = wasForgotten;")(lib)
+    "\nexports.current = serviceSync; exports.forget = forget; exports.wasForgotten = wasForgotten;")(lib)
+  const first = syncFixture()
+  const replacement = syncFixture()
   assert.equal(lib.running(), false)
-  lib.start()
+  lib.start(first)
   assert.equal(lib.running(), true)
-  lib.stop()
-  lib.stop()
+  first.acceptWorkspaces(JSON.stringify([{ id: -10, name: "code", tiledLayout: "master" }]))
+  assert.equal(lib.current().liveWorkspaceLayouts["name:code"], "master")
+  lib.start(replacement)
+  lib.stop(first)
+  lib.stop(first)
+  assert.equal(lib.current(), replacement)
+  lib.stop(replacement)
+  assert.equal(lib.current(), null)
   assert.equal(lib.running(), false)
   lib.forget("3")
   assert.equal(lib.wasForgotten("3"), true)
@@ -3575,6 +3590,48 @@ function syncFixture() {
   }
   return state
 }
+
+test("only the service schedules background work, while panel actions and standalone sync still work", () => {
+  let mounted = true
+  function instance(panelInstance) {
+    const state = syncFixture()
+    state.panelInstance = panelInstance
+    state.Shared = { serviceRunning: () => mounted }
+    state.eventSync = { restart: () => state.sync() }
+    state.onRawEvent = qmlFunction("HyprlandSync.qml", "onRawEvent", state)
+    return state
+  }
+  for (const name of ["configreloaded", "renameworkspace", "createworkspacev2", "destroyworkspacev2",
+    "moveworkspacev2", "monitoraddedv2", "monitorremoved"]) {
+    const service = instance(false)
+    const panel = instance(true)
+    service.onRawEvent({ name, data: "1,1" })
+    panel.onRawEvent({ name, data: "1,1" })
+    assert.equal(service.workspaceRead.running, true, name)
+    assert.equal(panel.workspaceRead.running, false, name)
+    panel.sync()
+    assert.equal(panel.workspaceRead.running, true, "explicit action still syncs")
+  }
+  mounted = false
+  const standalone = instance(true)
+  standalone.onRawEvent({ name: "configreloaded" })
+  assert.equal(standalone.workspaceRead.running, true)
+})
+
+test("panels follow service renames without saving twice and resume saving standalone", () => {
+  const config = Model.normalizeConfig({ profiles: [{ name: "default", assignments: { "name:old": "focus" } }] })
+  for (const mounted of [true, false]) {
+    const root = { config, selectedWorkspace: "name:old" }
+    const saves = []
+    const rename = qmlFunction("Panel.qml", "onWorkspacesRenamed", {
+      root, Model, Shared: { serviceRunning: () => mounted }, store: { save: next => saves.push(next) }
+    })
+    rename({ "name:old": "name:new" })
+    assert.equal(root.selectedWorkspace, "name:new")
+    assert.equal(saves.length, mounted ? 0 : 1)
+    if (!mounted) assert.equal(Model.activeProfile(saves[0]).assignments["name:new"], "focus")
+  }
+})
 
 test("a full sync uses fresh compositor data instead of the QML monitor cache", () => {
   const sync = syncFixture()

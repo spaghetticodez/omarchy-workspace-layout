@@ -31,16 +31,23 @@ function wasForgotten(key, now) {
 // service both ran the Super+L watcher and both re-applied every config
 // change (upstream issue #14). While a service runs, it owns that background
 // work and the panel keeps only what the user does in it.
-var services = 0
+// Keep the sync objects, not just a count: their live layout and applied
+// properties are reactive, so panels need no second workspace read or eval.
+var services = []
 
-function serviceStarted() {
-  services += 1
+function serviceStarted(sync) {
+  if (services.indexOf(sync) === -1) services.push(sync)
 }
 
-function serviceStopped() {
-  if (services > 0) services -= 1
+function serviceStopped(sync) {
+  var index = services.indexOf(sync)
+  if (index !== -1) services.splice(index, 1)
+}
+
+function serviceSync() {
+  return services.length ? services[services.length - 1] : null
 }
 
 function serviceRunning() {
-  return services > 0
+  return !!serviceSync()
 }

@@ -82,8 +82,8 @@ Item {
   onWorkspaceMonitorsChanged: if (store.ready) syncTimer.restart()
 
   Component.onCompleted: {
-    Shared.serviceStarted()
+    Shared.serviceStarted(sync)
     sync.ensureLoader()
   }
-  Component.onDestruction: Shared.serviceStopped()
+  Component.onDestruction: Shared.serviceStopped(sync)
 }

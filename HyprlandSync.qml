@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
 import "Model.js" as Model
+import "Shared.js" as Shared
 
 // Keep full syncs, one-shot actions, and swaps in order. Preview has a separate latest-wins queue.
 Item {
@@ -13,6 +14,7 @@ Item {
   property var workspaceIds: []
   property var workspaceMonitors: ({})
   property bool manageLoader: false
+  property bool panelInstance: false
   property string sourceToken: ""
 
   readonly property string home: Quickshell.env("HOME")
@@ -292,6 +294,9 @@ Item {
         delete names[String(event.data).split(",")[0]]
         root.previousWorkspaceNames = names
       }
+      // Check the shared registry directly: the panel's poll may not yet
+      // have seen a newly mounted service. Manual sync() stays independent.
+      if (root.panelInstance && Shared.serviceRunning()) return
       if (["configreloaded", "renameworkspace", "createworkspacev2", "destroyworkspacev2",
         "moveworkspacev2", "monitoraddedv2", "monitorremoved"].indexOf(event.name) !== -1) {
         eventSync.restart()
@@ -302,6 +307,6 @@ Item {
   Timer {
     id: eventSync
     interval: 180
-    onTriggered: root.sync()
+    onTriggered: if (!root.panelInstance || !Shared.serviceRunning()) root.sync()
   }
 }
