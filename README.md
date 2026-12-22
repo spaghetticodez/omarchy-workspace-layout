@@ -37,14 +37,14 @@ save the arrangement as a profile. The full manual is in
   a pin now has **New windows**: *always* (the old behaviour, still the
   default), *first window* only, or *where launched*, which keeps the app's
   slot on its own workspace but never moves a window.
-- **Omarchy 4.5 Super+L works again.** 4.5 writes `o.workspace_mode(...)`
-  files that the plugin could not read, so every Hyprland reload put dwindle
-  back over your Super+L choice and over the default layout chosen in
-  Appearance. Both formats are read now, the 4.5 default layout is followed,
-  a workspace cycled back to the default follows it, a Super+L press on a
-  workspace running one of the plugin's layouts sticks instead of being undone
-  at the next sync, and floating is left to Omarchy.
-- **Borders that only show when focus moves.** Optional (`borders → flash on
+- **Super+L and Super+N.** Follow even a return to the default that writes
+  no workspace file, without treating a reload as another key press. The open
+  canvas follows workspace changes unless pinned or mid-drag.
+- **Upgrading to 1.5.0:** the new panel supports per-monitor workspace blocks,
+  Tabbed workspaces and mixed apps in one place. Back up `workspace-layout.json`
+  before updating: the next save uses version 2. Unassigned workspaces follow
+  Omarchy. Review old custom launch commands in the app editor before use.
+- **Borders that only show when focus moves.** Optional (`Flash borders on
   focus` at the foot of the panel): all borders stay transparent, tab-group
   borders included, and the
   active one shows in your theme's colour for two seconds after a focus

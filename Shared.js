@@ -1,53 +1,82 @@
 .pragma library
 
-// State shared by every copy of the plugin's QML in one shell.
+// What the copies of this plugin in one shell process know together.
 //
-// A `.pragma library` script is instantiated once per engine and handed to
-// every importer, unlike Model.js, which each importing component evaluates
-// on its own. The bar widget's panel (one per screen) and the service are
-// separate components, so this is the only place they can see each other.
+// The bar mounts a panel on each monitor, and the shell mounts Service.qml
+// beside them. With 2 monitors, 3 copies read one document and talk to one
+// compositor. When each of them watches the same folder and applies the same
+// rules, the work triples, and a slow copy can put an old layout back.
+//
+// The shell loads a library file once, so all copies see the record below. One
+// copy leads. It does the background work and tells the others what Hyprland
+// reports. An action still runs in the copy that the user works in.
 
-// Super+L files this plugin deleted itself, by workspace number, with the
-// time it happened. Omarchy 4.5 also deletes these files, and that deletion
-// means "follow the default again"; ours (after a swap) does not.
-var forgotten = ({})
+var copies = []
+var state = blank()
 
-function forget(key) {
-  forgotten[String(key)] = Date.now()
-}
-
-function wasForgotten(key, now) {
-  var at = forgotten[String(key)]
-  if (at === undefined) return false
-  if ((now === undefined ? Date.now() : now) - at > 15000) {
-    delete forgotten[String(key)]
-    return false
+function blank() {
+  return {
+    // The copy that does the background work.
+    leader: null,
+    // The copy that swaps two workspaces now. The others wait for it.
+    swapper: null,
+    // The Lua that Hyprland runs, or "" when nobody knows.
+    applied: "",
+    // The text of the generated file, or null before the first read.
+    written: null,
+    // Which layouts showed up on their workspaces since then. See
+    // followLiveLayouts in Model.js.
+    seen: null,
+    // The workspaces that somebody else took and that Hyprland still has a claim
+    // for. See letGoLua in Model.js.
+    released: {},
+    // Workspaces by id, to find each rename once and not once per copy.
+    names: null,
+    // The last reply about the workspaces, for a copy that joins later.
+    live: null
   }
-  return true
 }
 
-// Mounted copies of Service.qml. Omarchy 4.x mounts the service for every
-// enabled plugin that declares one, bar widget or not, so the panel and the
-// service both ran the Super+L watcher and both re-applied every config
-// change (upstream issue #14). While a service runs, it owns that background
-// work and the panel keeps only what the user does in it.
-// Keep the sync objects, not just a count: their live layout and applied
-// properties are reactive, so panels need no second workspace read or eval.
-var services = []
-
-function serviceStarted(sync) {
-  if (services.indexOf(sync) === -1) services.push(sync)
+function join(copy) {
+  copies.push(copy)
+  if (state.live) copy.adoptLive(state.live)
+  if (state.applied !== "") copy.adoptResult("")
+  elect()
 }
 
-function serviceStopped(sync) {
-  var index = services.indexOf(sync)
-  if (index !== -1) services.splice(index, 1)
+function leave(copy) {
+  copies = copies.filter(function(other) { return other !== copy })
+  if (state.swapper === copy) state.swapper = null
+  if (state.leader === copy) state.leader = null
+  if (copies.length === 0) state = blank()
+  else elect()
 }
 
-function serviceSync() {
-  return services.length ? services[services.length - 1] : null
+// The lowest rank leads, and the copy that joined first among equals. The
+// service has the lowest rank: a panel goes away with its monitor.
+function elect() {
+  var next = copies[0]
+  for (var i = 1; i < copies.length; i++) {
+    if (copies[i].rank < next.rank) next = copies[i]
+  }
+  var previous = state.leader
+  if (next === previous) return
+  state.leader = next
+  if (previous) previous.leads = false
+  next.leads = true
 }
 
-function serviceRunning() {
-  return !!serviceSync()
+function tell(name, value) {
+  var list = copies.slice()
+  for (var i = 0; i < list.length; i++) list[i][name](value)
+}
+
+// Look at Hyprland again soon. For a copy that knows of a reason to.
+function refresh() {
+  if (state.leader) state.leader.refresh()
+}
+
+function endSwap() {
+  state.swapper = null
+  tell("drive")
 }
