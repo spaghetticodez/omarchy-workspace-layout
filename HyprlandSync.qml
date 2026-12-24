@@ -75,7 +75,7 @@ Item {
   onActiveChanged: refresh()
   onLeadsChanged: {
     if (!leads) return
-    hyprlandLuaFile.reload()
+    hyprlandLuaFile.load()
     refresh()
   }
 
@@ -238,7 +238,7 @@ Item {
 
   Process {
     id: workspaceRead
-    command: ["hyprctl", "-j", "workspaces"]
+    command: Model.hyprctlReadArgs(["workspaces"])
     stdout: StdioCollector { id: workspaceReply; waitForEnd: true }
     onExited: function(exitCode, exitStatus) {
       try {
@@ -263,7 +263,7 @@ Item {
       root.currentReleases.forEach(function(id) { delete Shared.state.released[id] })
       if (root.currentSync !== Shared.state.written) {
         Shared.state.written = root.currentSync
-        luaFile.setText(root.currentSync)
+        luaFile.save(root.currentSync)
       }
       root.settle()
       Shared.tell("noteRun", true)
@@ -387,36 +387,34 @@ Item {
     }
   }
 
-  FileView {
+  function forgetBlocks() {
+    var hadBlocks = Object.keys(monitorBlocks).length > 0
+    monitorBlocks = ({})
+    var first = !monitorBlocksLoaded
+    monitorBlocksLoaded = true
+    if (first) drive()
+    else if (hadBlocks) refresh()
+  }
+
+  LimitedFile {
     id: monitorBlocksFile
     path: root.monitorBlocksPath
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: {
-      root.monitorBlocks = Model.parseMonitorBlocks(text())
+    watching: true
+    onLoaded: function(text) {
+      root.monitorBlocks = Model.parseMonitorBlocks(text)
       var first = !root.monitorBlocksLoaded
       root.monitorBlocksLoaded = true
       if (first) root.drive()
       else root.refresh()
     }
-    onLoadFailed: {
-      var hadBlocks = Object.keys(root.monitorBlocks).length > 0
-      root.monitorBlocks = ({})
-      var first = !root.monitorBlocksLoaded
-      root.monitorBlocksLoaded = true
-      if (first) root.drive()
-      else if (hadBlocks) root.refresh()
-    }
+    onFailed: root.forgetBlocks()
   }
 
-  FileView {
+  // Without a read, `written` stays null, and the next sync writes the file.
+  LimitedFile {
     id: luaFile
     path: root.luaPath
-    atomicWrites: true
-    watchChanges: false
-    printErrors: false
-    onLoaded: if (Shared.state.written === null) Shared.state.written = text()
+    onLoaded: function(text) { if (Shared.state.written === null) Shared.state.written = text }
     onSaveFailed: {
       Shared.state.written = ""
       Shared.tell("adoptResult", "Cannot save the generated layouts: " + root.luaPath)
@@ -424,17 +422,18 @@ Item {
   }
 
   // The line in the user's config that loads the generated file.
-  FileView {
+  LimitedFile {
     id: hyprlandLuaFile
     path: root.hyprlandLuaPath
-    atomicWrites: true
-    watchChanges: false
-    printErrors: false
-    onLoaded: {
-      var current = text()
-      if (root.leads && Model.needsLoader(current)) setText(Model.withLoader(current))
+    onLoaded: function(text) { if (root.leads && Model.needsLoader(text)) save(Model.withLoader(text)) }
+    onFailed: function(reason) {
+      if (root.leads && reason !== "missing") root.loaderFailed()
     }
-    onSaveFailed: Shared.tell("adoptResult", "Cannot install the layout loader: " + root.hyprlandLuaPath)
+    onSaveFailed: root.loaderFailed()
+  }
+
+  function loaderFailed() {
+    Shared.tell("adoptResult", "Cannot install the layout loader: " + hyprlandLuaPath)
   }
 
   OmarchyToggleFollow {
@@ -469,7 +468,7 @@ Item {
       if (event.name === "configreloaded") {
         root.forgetApplied()
         Shared.state.written = null
-        luaFile.reload()
+        luaFile.load()
       }
       if (["configreloaded", "renameworkspace", "createworkspacev2", "destroyworkspacev2",
         "moveworkspacev2", "changeworkspaceid", "monitoraddedv2", "monitorremoved"].indexOf(event.name) !== -1) {

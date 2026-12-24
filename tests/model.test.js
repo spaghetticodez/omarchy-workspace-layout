@@ -4294,6 +4294,43 @@ test("the watcher scans recorded presses beside the Super+L files", () => {
   }
 })
 
+test("the scan of recorded presses and of default.lua has the limits of the Super+L files", () => {
+  const dirs = modeTempDirs()
+  const line = (ws, mode) => 'o.workspace_mode({ workspace = "' + ws + '", mode = "' + mode + '" })\n'
+  const scan = () => {
+    const command = Model.omarchyToggleScanArgs(dirs.saved, {}, dirs.live)
+    const run = childProcess.spawnSync(command[0], command.slice(1), { encoding: "utf8", maxBuffer: 1 << 26 })
+    assert.equal(run.status, 0, run.stderr)
+    return run.stdout
+  }
+  try {
+    const count = Model.MAX_TOGGLE_FILES + 40
+    for (let i = 1; i <= count; i++) {
+      fs.writeFileSync(path.join(dirs.live, "1-" + String(1e13 + i) + ".lua"), line(1, "dwindle"))
+    }
+    // A link is not a record, and neither is a folder.
+    fs.symlinkSync("/dev/zero", path.join(dirs.live, "2-1.lua"))
+    fs.mkdirSync(path.join(dirs.live, "2-2.lua"))
+    fs.writeFileSync(path.join(dirs.saved, "default.lua"), 'o.workspace_mode({ default = "scrolling" })\n')
+    const first = scan()
+    const ids = Model.liveRecordIds(first)
+    assert.equal(ids.length, Model.MAX_TOGGLE_FILES)
+    assert.ok(ids.every((id) => /^1-\d+$/.test(id)), "only real records")
+    assert.match(first, /\u001edefault\u001f[^\u001f]+\u001fo\.workspace_mode\(\{ default = "scrolling" \}\)/)
+    // A scan deletes what it read, so the next one reads the rest.
+    for (const id of ids) fs.rmSync(path.join(dirs.live, id + ".lua"))
+    assert.equal(Model.liveRecordIds(scan()).length, 40)
+
+    // default.lua above the limit is skipped, and does not fill the reply.
+    fs.truncateSync(path.join(dirs.saved, "default.lua"), 2 ** 40)
+    const large = scan()
+    assert.doesNotMatch(large, /\u001edefault\u001f/)
+    assert.ok(large.length < 40 * 600, "the reply has " + large.length + " characters")
+  } finally {
+    fs.rmSync(dirs.root, { recursive: true, force: true })
+  }
+})
+
 // ----------------------------------------------------------------- loader
 
 test("the Hyprland loader line is added once and only once", () => {
@@ -4691,16 +4728,15 @@ test("a workspace's menu offers a swap with each other numbered workspace in the
 function storeFixture() {
   const state = {
     Model, config: Model.defaultConfig(), ready: false, fromDisk: false,
-    lastError: "", revision: 0, missingReads: 0, saveTries: 0, retryRead: false, sourceToken: "missing",
+    unread: false, lastError: "", revision: 0, missingReads: 0, saveTries: 0, retryRead: false, sourceToken: "missing",
     saveRetry: { running: false, restart() { this.running = true }, stop() { this.running = false } },
     path: "/config/workspace-layout.json", loads: [], writes: [],
-    FileViewError: { FileNotFound: 2, PermissionDenied: 3 },
     console: { warn() {} },
     loaded(existed) { state.loads.push(existed) },
-    file: { setText(text) { state.writes.push(text) }, reload() {} }
+    file: { save(text) { state.writes.push(text) }, load() {} }
   }
   state.root = state
-  for (const name of ["apply", "save", "write", "saveFailed", "mutate", "stage", "adopt", "readFailed", "finishPresence"]) {
+  for (const name of ["apply", "save", "write", "saveFailed", "mutate", "stage", "adopt", "readFailed", "keepFile", "finishPresence"]) {
     state[name] = qmlFunction("ConfigStore.qml", name, state)
   }
   return state
@@ -4765,8 +4801,8 @@ test("read failures and invalid JSON preserve the last good custom config", () =
   })
   store.adopt(JSON.stringify(custom))
   assert.equal(store.fromDisk, true)
-  for (const error of [store.FileViewError.FileNotFound, store.FileViewError.PermissionDenied]) {
-    store.readFailed(error)
+  for (const reason of ["missing", "unreadable", "large"]) {
+    store.readFailed(reason)
     store.finishPresence(0, 0)
     store.finishPresence(0, 0)
     assert.deepEqual(store.config, custom)
@@ -4778,6 +4814,79 @@ test("read failures and invalid JSON preserve the last good custom config", () =
   }
   assert.equal(store.revision, 1)
   assert.deepEqual(store.writes, [])
+})
+
+test("a save that comes back from the disk does not undo a drag", () => {
+  const store = storeFixture()
+  store.adopt("{}")
+  store.mutate(draft => { draft.layouts[0].name = "Saved" })
+  store.stage(draft => { draft.layouts[0].name = "Dragged" })
+  const revision = store.revision
+  store.adopt(store.writes[0])
+  // Hyprland still hears of it, because it refuses a document that is not on the disk.
+  assert.deepEqual([store.config.layouts[0].name, store.revision], ["Dragged", revision + 1])
+  // The change of somebody else counts, also in a drag.
+  store.adopt(store.writes[0].replace("Saved", "Theirs"))
+  assert.equal(store.config.layouts[0].name, "Theirs")
+  // The same text ends an error, as when the user takes a typing error back.
+  store.adopt("{")
+  store.adopt(store.writes[0].replace("Saved", "Theirs"))
+  assert.deepEqual([store.lastError, store.unread, store.config.layouts[0].name], ["", false, "Theirs"])
+})
+
+test("nothing writes over a config that the plugin cannot read", () => {
+  const store = storeFixture()
+  const edit = () => store.mutate(draft => { draft.profiles[0].assignments = { 2: "focus" } })
+  const causes = {
+    "a typing error": () => store.adopt('{ "mine": [1, 2, }'),
+    "no permission": () => store.readFailed("unreadable"),
+    "too large": () => store.readFailed("large")
+  }
+  for (const [name, fail] of Object.entries(causes)) {
+    store.adopt("{}")
+    // A save that failed before does not come back either.
+    edit()
+    store.saveFailed()
+    store.writes.length = 0
+    const before = store.config
+    fail()
+    assert.deepEqual([edit(), store.save(store.config), store.stage(() => {})], [false, false, false], name)
+    assert.deepEqual([store.saveRetry.running, store.retryRead, store.ready, store.writes.length], [false, true, true, 0], name)
+    assert.equal(store.config, before, name)
+    assert.notEqual(store.lastError, "", name)
+  }
+  // The file is right again, or gone. Both end it.
+  store.adopt("{}")
+  assert.deepEqual([store.lastError, edit()], ["", true])
+  store.adopt("{")
+  store.readFailed("missing")
+  assert.equal(edit(), true)
+  // The same at the start, when the user deletes a file that never loaded.
+  const first = storeFixture()
+  first.adopt("{")
+  assert.deepEqual([first.ready, first.unread], [false, true])
+  first.finishPresence(0, 0)
+  first.finishPresence(0, 0)
+  assert.deepEqual([first.ready, first.unread, first.lastError], [true, false, ""])
+  const qml = fs.readFileSync(path.join(__dirname, "..", "Panel.qml"), "utf8")
+  assert.match(qml, /property bool editable: store\.ready && !store\.unread && /)
+})
+
+test("the plugin does not write a config that it could not read again", () => {
+  const store = storeFixture()
+  store.adopt("{}")
+  store.mutate(draft => { draft.profiles[0].assignments = { 2: "focus" } })
+  const [before, revision] = [store.config, store.revision]
+  const added = store.mutate(draft => {
+    for (let i = 0; i < 400; i++) {
+      draft.profiles[0].pins["app-" + i] = { workspace: "2", command: "é".repeat(Model.MAX_COMMAND_LENGTH), reviewed: true }
+    }
+  })
+  assert.equal(added, false)
+  assert.match(store.lastError, /not saved/)
+  assert.deepEqual([store.config, store.revision, store.writes.length], [before, revision, 1])
+  // A smaller change still works.
+  assert.equal(store.mutate(draft => { draft.profiles[0].assignments = {} }), true)
 })
 
 test("a Super+L snapshot keeps the identity of each file and ignores other contents", () => {
@@ -4987,13 +5096,14 @@ function toggleFolder(files) {
   const write = (name, layout) => fs.writeFileSync(path.join(dir, name),
     'o.workspace_mode({ workspace = "' + name.replace(".lua", "") + '", mode = "' + layout + '" })\n')
   for (const name in files) write(name, files[name])
-  const scan = (forget) => {
+  const print = (forget) => {
     const args = Model.omarchyToggleScanArgs(dir, forget)
-    const run = childProcess.spawnSync(args[0], args.slice(1), { encoding: "utf8" })
+    const run = childProcess.spawnSync(args[0], args.slice(1), { encoding: "utf8", maxBuffer: 1 << 26 })
     assert.equal(run.status, 0, run.stderr)
-    return Model.parseOmarchyToggleSnapshot(run.stdout)
+    return run.stdout
   }
-  return { dir, write, scan, done: () => fs.rmSync(dir, { recursive: true, force: true }) }
+  const scan = (forget) => Model.parseOmarchyToggleSnapshot(print(forget))
+  return { dir, write, print, scan, done: () => fs.rmSync(dir, { recursive: true, force: true }) }
 }
 
 test("the Super+L reader deletes a file only when nobody wrote it since", () => {
@@ -5010,6 +5120,204 @@ test("the Super+L reader deletes a file only when nobody wrote it since", () => 
     assert.deepEqual(fs.readdirSync(folder.dir).sort(), ["3.lua", "default.lua", "notes.txt"])
   } finally {
     folder.done()
+  }
+})
+
+test("the Super+L reader skips a file that is too large", () => {
+  const folder = toggleFolder({ "2.lua": "scrolling", "3.lua": "master", "4.lua": "dwindle" })
+  const pad = (name, bytes) => {
+    const file = path.join(folder.dir, name)
+    const text = fs.readFileSync(file, "utf8")
+    fs.writeFileSync(file, text + "-".repeat(bytes - text.length))
+  }
+  try {
+    pad("2.lua", Model.MAX_TOGGLE_BYTES)
+    pad("3.lua", Model.MAX_TOGGLE_BYTES + 1)
+    // The size is in the metadata, so a sparse file needs no disk space.
+    fs.truncateSync(path.join(folder.dir, "4.lua"), 2 ** 40)
+    // A link counts as the file that it names. A device and a folder are no files.
+    fs.renameSync(path.join(folder.dir, "4.lua"), path.join(folder.dir, "large.txt"))
+    fs.symlinkSync("large.txt", path.join(folder.dir, "4.lua"))
+    fs.symlinkSync("2.lua", path.join(folder.dir, "5.lua"))
+    fs.symlinkSync("/dev/zero", path.join(folder.dir, "6.lua"))
+    fs.mkdirSync(path.join(folder.dir, "7.lua"))
+    const reply = folder.print({})
+    assert.ok(reply.length < 3 * Model.MAX_TOGGLE_BYTES, "the reply has " + reply.length + " characters")
+    assert.deepEqual(Object.keys(Model.parseOmarchyToggleSnapshot(reply)), ["2"])
+  } finally {
+    folder.done()
+  }
+})
+
+test("the Super+L reader stops after a number of files", () => {
+  const folder = toggleFolder({})
+  try {
+    const count = Model.MAX_TOGGLE_FILES + 40
+    for (let i = count; i > 0; i--) folder.write(i + ".lua", "scrolling")
+    // Other files do not take the place of a workspace.
+    for (let i = 0; i < 300; i++) fs.writeFileSync(path.join(folder.dir, "0" + i + "x.lua"), "")
+    const found = Object.keys(folder.scan({})).map(Number)
+    assert.equal(found.length, Model.MAX_TOGGLE_FILES)
+    assert.equal(Math.max(...found), Model.MAX_TOGGLE_FILES)
+  } finally {
+    folder.done()
+  }
+})
+
+test("nothing reads a file or a reply without a limit", () => {
+  const root = path.join(__dirname, "..")
+  for (const name of fs.readdirSync(root).filter((file) => file.endsWith(".qml"))) {
+    const qml = fs.readFileSync(path.join(root, name), "utf8")
+    // FileView has no limit, so only LimitedFile has one, to watch and to write.
+    const views = qml.split(/\bFileView\s*\{/).slice(1).map((part) => part.slice(0, part.indexOf("\n  }")))
+    assert.equal(views.length, name === "LimitedFile.qml" ? 2 : 0, name)
+    for (const view of views) {
+      assert.match(view, /preload: false/)
+      assert.doesNotMatch(view, /onLoaded|blockLoading|blockAllReads/)
+    }
+    assert.doesNotMatch(qml, /\b(watcher|writer)\.(text|data)\b/, name)
+    assert.doesNotMatch(qml, /"hyprctl", "-j"|hyprctl -j/, name)
+    assert.doesNotMatch(qml, /\bcat /, name)
+  }
+  const lua = Model.generateLua(Model.defaultConfig(), [1]) + Model.guardConfigLua("", "/config", "token")
+  assert.match(lua, /:read\(/)
+  assert.doesNotMatch(lua, /:read\(\s*["']/, "read('a') takes the whole file")
+})
+
+// One LimitedFile. `reader` and `writer` stand for the process and the FileView.
+function fileFixture() {
+  const file = {
+    Model, path: "/config/file", watching: true, writing: false, again: false, outdated: false, calls: [],
+    watcher: { reload() {} }, reader: { running: false },
+    writer: {
+      paths: [], set path(value) { this.paths.push(value) },
+      setText(text) { file.calls.push("write " + text) }
+    }
+  }
+  for (const name of ["loaded", "failed", "saved", "saveFailed"]) {
+    file[name] = (value) => file.calls.push(value === undefined ? name : name + " " + value)
+  }
+  for (const name of ["load", "arrived", "save", "written"]) file[name] = qmlFunction("LimitedFile.qml", name, file)
+  file.reply = (exitCode, bytes, text) => {
+    assert.equal(file.reader.running, true)
+    file.reader.running = false
+    file.arrived(exitCode, bytes, text)
+  }
+  file.told = () => file.calls.splice(0).join(", ")
+  return file
+}
+
+test("only a complete read inside the limit loads", () => {
+  const file = fileFixture()
+  const load = (exitCode, bytes) => {
+    file.load()
+    file.reply(exitCode, bytes, "text")
+    return file.told()
+  }
+  assert.equal(load(0, 0), "loaded text")
+  assert.equal(load(0, Model.MAX_FILE_BYTES), "loaded text")
+  assert.equal(load(0, Model.MAX_FILE_BYTES + 1), "failed large")
+  // A reply without a size is not a small file.
+  assert.equal(load(0, undefined), "failed large")
+  assert.equal(load(2, 0), "failed missing")
+  // No failure loads something, whatever the process printed before it.
+  for (const exitCode of [1, 3, 15, 127]) assert.equal(load(exitCode, 10), "failed unreadable")
+})
+
+test("a read and a write of one file do not mix", () => {
+  const file = fileFixture()
+  // The file changed during the read, so only the second read counts.
+  file.load()
+  file.load()
+  file.reply(0, 3, "old")
+  assert.equal(file.told(), "")
+  file.reply(0, 3, "new")
+  assert.equal(file.told(), "loaded new")
+  // A save during a read. The read has the content from before.
+  file.load()
+  file.save("mine")
+  file.reply(0, 3, "old")
+  assert.equal(file.told(), "write mine")
+  // The watcher reports the save before the write says that it is done.
+  file.load()
+  assert.equal(file.reader.running, false)
+  file.written(true)
+  assert.equal(file.told(), "saved")
+  file.reply(0, 4, "mine")
+  assert.equal(file.told(), "loaded mine")
+  // A failed write. The caller tries again, and the old file does not undo that.
+  file.load()
+  file.save("next")
+  file.load()
+  file.written(false)
+  file.reply(0, 4, "mine")
+  assert.deepEqual([file.told(), file.reader.running], ["write next, saveFailed", false])
+  // FileView skips a text that it knows, so it has to forget the text before each write.
+  assert.deepEqual(file.writer.paths, ["", "/config/file", "", "/config/file"])
+  // The plugin does not write what it could not read again.
+  file.save("x".repeat(Model.MAX_FILE_BYTES + 1))
+  assert.deepEqual([file.told(), file.writing], ["saveFailed", false])
+})
+
+test("the read command opens a file one time and stops after the limit", () => {
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wsl-read-"))
+  const at = (name) => path.join(dir, name)
+  const read = (name) => {
+    const args = Model.limitedReadArgs(at(name))
+    const run = childProcess.spawnSync(args[0], args.slice(1), { maxBuffer: 1 << 26, timeout: 5000 })
+    return [run.status, run.stdout.length]
+  }
+  try {
+    fs.writeFileSync(at("small"), "{}")
+    fs.writeFileSync(at("empty"), "")
+    fs.writeFileSync(at("full"), Buffer.alloc(Model.MAX_FILE_BYTES))
+    fs.writeFileSync(at("huge"), "")
+    fs.truncateSync(at("huge"), 2 ** 40)
+    fs.symlinkSync("small", at("link"))
+    fs.symlinkSync("nothing", at("broken"))
+    fs.symlinkSync("/dev/zero", at("device"))
+    fs.mkdirSync(at("folder"))
+    fs.writeFileSync(at("-n"), "text")
+    childProcess.spawnSync("mkfifo", [at("pipe")])
+    assert.deepEqual(read("small"), [0, 2])
+    assert.deepEqual(read("link"), [0, 2])
+    assert.deepEqual(read("empty"), [0, 0])
+    assert.deepEqual(read("-n"), [0, 4])
+    assert.deepEqual(read("full"), [0, Model.MAX_FILE_BYTES])
+    assert.deepEqual(read("huge"), [0, Model.MAX_FILE_BYTES + 1])
+    assert.deepEqual(read("nothing"), [2, 0])
+    for (const name of ["broken", "device", "folder", "pipe"]) assert.deepEqual(read(name), [3, 0], name)
+
+    // A file that grows as fast as it can while the command reads it.
+    fs.writeFileSync(at("grows"), "{}")
+    const writer = childProcess.spawn("sh", ["-c", 'head -c 50000000 /dev/zero >> "$1"', "grow", at("grows")])
+    let last = 0
+    for (let i = 0; i < 200 && last <= Model.MAX_FILE_BYTES; i++) last = read("grows")[1]
+    writer.kill()
+    assert.equal(last, Model.MAX_FILE_BYTES + 1)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("a reply of hyprctl has a limit, and a failure stays a failure", () => {
+  const bin = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wsl-bin-"))
+  const run = (script, names) => {
+    fs.writeFileSync(path.join(bin, "hyprctl"), "#!/bin/sh\n" + script + "\n", { mode: 0o755 })
+    const args = Model.hyprctlReadArgs(names)
+    return childProcess.spawnSync(args[0], args.slice(1),
+      { encoding: "utf8", maxBuffer: 1 << 26, env: { ...process.env, PATH: bin + ":" + process.env.PATH } })
+  }
+  try {
+    const good = run('echo "[\\"$1 $2\\"]"', ["clients", "monitors"])
+    assert.deepEqual([good.status, good.stdout.split("\u001e").map((part) => JSON.parse(part)[0])],
+      [0, ["-j clients", "-j monitors"]])
+    assert.equal(run("exit 3", ["workspaces"]).status, 3)
+    const large = run("head -c 9000000 /dev/zero | tr '\\0' x", ["clients"])
+    assert.notEqual(large.status, 0)
+    assert.equal(large.stdout.length, Model.MAX_REPLY_BYTES)
+  } finally {
+    fs.rmSync(bin, { recursive: true, force: true })
   }
 })
 
@@ -5488,6 +5796,39 @@ test("config fingerprints agree with Lua for UTF-8 and stop stale syncs", { skip
   assert.throws(() => runLua(prelude + "\n" + Model.guardConfigLua("print('wrong')", "/config/layout.json", Model.contentToken("stale"))), /config changed/)
   assert.throws(() => runLua(prelude + "\n" + Model.guardConfigLua("print('wrong')", "/config/layout.json", "missing")), /config changed/)
   assert.equal(Model.contentToken("hello"), "4f9f2cab")
+})
+
+test("the guard and the runtime read a limited part of a file", { skip: !luaAvailable }, () => {
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wsl-guard-"))
+  const file = path.join(dir, "workspace-layout.json")
+  const guard = (token) => runLua(Model.guardConfigLua("print('applied')", file, token)).trim()
+  try {
+    for (const text of ["", "{}\n", "x".repeat(Model.MAX_FILE_BYTES)]) {
+      fs.writeFileSync(file, text)
+      assert.equal(guard(Model.contentToken(text)), "applied")
+    }
+    // No copy of the plugin loads this one, so none has its token.
+    fs.writeFileSync(file, "x".repeat(Model.MAX_FILE_BYTES + 5))
+    assert.throws(() => guard(Model.contentToken("x".repeat(Model.MAX_FILE_BYTES))), /config changed/)
+    fs.rmSync(file)
+    assert.equal(guard("missing"), "applied")
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+
+  // A file of Super+L that Omarchy did not write counts as no file.
+  const claimed = Model.defaultConfig()
+  claimed.profiles[0].assignments = { 2: "focus" }
+  const steps = [lua_prelude(), "hl.get_config = function() return 'dwindle' end",
+    "hl.workspace_rule = function(spec) LAST = spec.layout end",
+    Model.evalPayload(Model.generateLua(claimed, [2])), Model.evalPayload(Model.generateLua(Model.defaultConfig(), [2])),
+    "print(LAST)"].join("\n")
+  withOmarchyModes({ 2: "scrolling", default: "master" }, (state) => {
+    const saved = path.join(state, "omarchy", "workspace-layouts", "2.lua")
+    assert.equal(runLua(steps, state).trim(), "scrolling")
+    fs.appendFileSync(saved, "-".repeat(Model.MAX_TOGGLE_BYTES))
+    assert.equal(runLua(steps, state).trim(), "master")
+  })
 })
 
 function groupedClients() {
