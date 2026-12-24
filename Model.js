@@ -5254,6 +5254,17 @@ function documentText(config) {
   return JSON.stringify(config, null, 2) + "\n"
 }
 
+// How long the store waits before it reads the config again. A file that is
+// missing can come back in a moment, when another program replaces it. A file
+// that the plugin read and could not use stays wrong until somebody changes it,
+// and the watcher reports that. The slow read is only for a change that the
+// watcher missed, or that it cannot see, such as a new permission.
+var CONFIG_RETRY_MS = 500
+var CONFIG_KEPT_RETRY_MS = 5000
+function configRetryMs(unread) {
+  return unread ? CONFIG_KEPT_RETRY_MS : CONFIG_RETRY_MS
+}
+
 // The plugin has to be able to read what it writes.
 function fitsOnDisk(text) {
   return utf8Bytes(text).length <= MAX_FILE_BYTES
@@ -5557,6 +5568,7 @@ if (typeof module !== "undefined") {
     shellQuote: shellQuote,
     documentText: documentText,
     fitsOnDisk: fitsOnDisk,
+    configRetryMs: configRetryMs,
     contentToken: contentToken,
     guardConfigLua: guardConfigLua,
     evalPayload: evalPayload,

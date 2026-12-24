@@ -26,6 +26,8 @@ Item {
   property int missingReads: 0
   property int saveTries: 0
   property bool retryRead: false
+  // The content and the error that the log already has. See keepFile.
+  property string warned: ""
   property string sourceToken: "missing"
 
   // Bumped on every load and every save, so consumers can react to "the
@@ -103,22 +105,30 @@ Item {
       lastError = ""
       retryRead = false
       unread = false
+      warned = ""
       ready = true
       if (own) revision++
       else apply(document)
       loaded(true)
     } catch (error) {
-      keepFile("Cannot read the layout config. Correct the JSON in " + path)
-      console.warn("workspace-layout:", lastError, error)
+      keepFile("Cannot read the layout config. Correct the JSON in " + path,
+        Model.contentToken(text) + " " + error)
     }
   }
 
-  // The last good document stays in use, and the file stays as it is.
-  function keepFile(message) {
+  // The last good document stays in use, and the file stays as it is. The
+  // watcher reports the next change of the file. The read that still repeats is
+  // slow, see Model.configRetryMs, and it finds the same content each time. So
+  // the log gets one line for each content, not one for each read.
+  function keepFile(message, detail) {
     unread = true
     retryRead = true
     saveRetry.stop()
     lastError = message
+    var mark = message + " " + detail
+    if (warned === mark) return
+    warned = mark
+    console.warn("workspace-layout:", message, detail)
   }
 
   // Without a file there is nothing to keep, so the next edit makes a new one.
@@ -126,10 +136,11 @@ Item {
     if (reason !== "missing") {
       keepFile((reason === "large"
         ? "The layout config has more than 1 MiB, so the plugin does not read it: "
-        : "Cannot read the layout config: ") + path)
+        : "Cannot read the layout config: ") + path, reason)
       return
     }
     unread = false
+    warned = ""
     retryRead = true
     lastError = "The layout config is missing: " + path
   }
@@ -149,6 +160,7 @@ Item {
     lastError = ""
     retryRead = false
     unread = false
+    warned = ""
     ready = true
     revision++
     loaded(false)
@@ -187,8 +199,9 @@ Item {
     onExited: function(exitCode, exitStatus) { root.finishPresence(exitCode, exitStatus) }
   }
 
+  // A file that is kept needs no fast retry: only another change makes it right.
   Timer {
-    interval: 500
+    interval: Model.configRetryMs(root.unread)
     running: !root.ready || root.retryRead
     repeat: true
     onTriggered: {

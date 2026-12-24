@@ -4729,9 +4729,10 @@ function storeFixture() {
   const state = {
     Model, config: Model.defaultConfig(), ready: false, fromDisk: false,
     unread: false, lastError: "", revision: 0, missingReads: 0, saveTries: 0, retryRead: false, sourceToken: "missing",
+    warned: "", warnings: [],
     saveRetry: { running: false, restart() { this.running = true }, stop() { this.running = false } },
     path: "/config/workspace-layout.json", loads: [], writes: [],
-    console: { warn() {} },
+    console: { warn(...parts) { state.warnings.push(parts.join(" ")) } },
     loaded(existed) { state.loads.push(existed) },
     file: { save(text) { state.writes.push(text) }, load() {} }
   }
@@ -4870,6 +4871,41 @@ test("nothing writes over a config that the plugin cannot read", () => {
   assert.deepEqual([first.ready, first.unread, first.lastError], [true, false, ""])
   const qml = fs.readFileSync(path.join(__dirname, "..", "Panel.qml"), "utf8")
   assert.match(qml, /property bool editable: store\.ready && !store\.unread && /)
+})
+
+test("a config that the plugin cannot read is read again slowly, with one line in the log", () => {
+  const store = storeFixture()
+  const qml = fs.readFileSync(path.join(__dirname, "..", "ConfigStore.qml"), "utf8")
+  assert.match(qml, /interval: Model\.configRetryMs\(root\.unread\)/)
+  assert.doesNotMatch(qml, /interval: 500\b/)
+  // A missing file can come back in a moment. A kept file waits for a change.
+  assert.equal(Model.configRetryMs(false), 500)
+  assert.ok(Model.configRetryMs(true) >= 5000)
+
+  store.adopt("{}")
+  // Each retry finds the same content.
+  for (let i = 0; i < 20; i++) store.adopt('{ "mine": [1, 2, }')
+  assert.equal(store.warnings.length, 1)
+  assert.match(store.warnings[0], /Correct the JSON/)
+  assert.deepEqual([store.unread, store.retryRead], [true, true])
+  // Another typing error is news.
+  for (let i = 0; i < 20; i++) store.adopt('{ "mine": [1, 2 }')
+  assert.equal(store.warnings.length, 2)
+  // So is another cause, one time each.
+  for (let i = 0; i < 20; i++) store.readFailed("large")
+  for (let i = 0; i < 20; i++) store.readFailed("unreadable")
+  assert.equal(store.warnings.length, 4)
+  assert.match(store.warnings[2], /more than 1 MiB/)
+  // A good file ends it, and the same error after that is in the log again.
+  store.adopt("{}")
+  assert.deepEqual([store.unread, store.retryRead, store.warned], [false, false, ""])
+  store.adopt('{ "mine": [1, 2 }')
+  assert.equal(store.warnings.length, 5)
+  // A missing file is no error of the user, and it ends the error too.
+  store.readFailed("missing")
+  assert.equal(store.warnings.length, 5)
+  store.adopt('{ "mine": [1, 2 }')
+  assert.equal(store.warnings.length, 6)
 })
 
 test("the plugin does not write a config that it could not read again", () => {
