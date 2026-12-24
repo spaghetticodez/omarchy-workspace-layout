@@ -6,6 +6,8 @@ real windows follow: 25/50/25, main and side, thirds, a grid, or your own shape.
 ![The panel](screenshots/panel.png)
 
 This is a fork of [bjarneo/omarchy-workspace-layout](https://github.com/bjarneo/omarchy-workspace-layout).
+It is up to date with upstream 1.5.2 and was last tested on Omarchy 4.6.2
+(Hyprland 0.57.2) on 2026-12-24.
 
 ## Install
 
